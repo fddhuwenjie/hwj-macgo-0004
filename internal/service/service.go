@@ -162,6 +162,9 @@ func (s *Service) RecordTests(workOrderID string, readings []TestReadingInput) e
 	if wo.Status != domain.StatusPartsReplaced && wo.Status != domain.StatusTested {
 		return domain.ErrInvalidTransition
 	}
+	if wo.CurrentRound > 1 && len(readings) > 0 {
+		wo.LockedStandardVersion = readings[0].StandardVersion
+	}
 
 	// 版本一致性：所有读数版本必须等于工单锁定版本
 	for _, r := range readings {
