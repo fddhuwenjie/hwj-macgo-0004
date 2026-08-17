@@ -199,7 +199,7 @@ func (s *MemoryStore) SaveTestReadings(readings []domain.TestReading) error {
 	list := s.readings[key]
 	newList := make([]domain.TestReading, 0, len(list)+len(readings))
 	for _, existing := range list {
-		if existing.Round != round {
+		if existing.Round == round {
 			newList = append(newList, existing)
 		}
 	}
