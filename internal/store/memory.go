@@ -167,7 +167,6 @@ func (s *MemoryStore) RevertSparePartAllocation(workOrderID string) error {
 
 	sp.Status = domain.SpareInStock
 	sp.AllocatedWorkOrder = ""
-	wo.SparePartSerial = ""
 	s.spareParts[sp.SerialNo] = sp
 	s.workOrders[workOrderID] = wo
 	return nil
