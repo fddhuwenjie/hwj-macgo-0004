@@ -197,9 +197,10 @@ func (s *MemoryStore) SaveTestReadings(readings []domain.TestReading) error {
 	}
 	key, round := readings[0].WorkOrderID, readings[0].Round
 	list := s.readings[key]
+	// 保留其他轮次的读数历史，仅替换本轮读数（同一轮次重新提交时覆盖旧值）。
 	newList := make([]domain.TestReading, 0, len(list)+len(readings))
 	for _, existing := range list {
-		if existing.Round == round {
+		if existing.Round != round {
 			newList = append(newList, existing)
 		}
 	}
