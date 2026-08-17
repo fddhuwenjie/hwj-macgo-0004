@@ -29,6 +29,10 @@ type Store interface {
 	SaveTestReadings(readings []domain.TestReading) error
 	GetTestReadings(workOrderID string, round int) ([]domain.TestReading, error)
 	CreateReleaseRecord(rec *domain.ReleaseRecord) error
+	// ReleaseWorkOrder 原子放行：在单次加锁内完成「校验工单为 Reviewed」
+	// 「更新为 Released」「按工单占用的备件序列号消耗备件」「写入放行记录」。
+	// 任一校验或写入失败均不落库，绝不产生「工单已放行而备件未消耗」的半完成结果。
+	ReleaseWorkOrder(workOrderID string, rec *domain.ReleaseRecord) error
 	ListWorkOrders(filter func(*domain.WorkOrder) bool) ([]*domain.WorkOrder, error)
 	ListSpareParts() ([]*domain.SparePart, error)
 }
@@ -229,34 +233,17 @@ func (s *Service) Review(workOrderID string, pass bool) error {
 	return s.store.UpdateWorkOrder(wo)
 }
 
-// Release 放行：Reviewed -> Released，创建放行记录，消耗备件。
+// Release 放行：Reviewed -> Released，消耗占用的备件并写入放行记录。
+// 工单状态、备件消耗、放行记录三者由存储层在单次加锁内原子完成：
+// 任一步骤失败均不落库，绝不会出现「工单已放行而备件未消耗」的半完成结果。
+// 重复放行（已 Released）在存储层重新校验状态后失败，返回 ErrWorkOrderNotReviewed。
 func (s *Service) Release(workOrderID string) error {
-	wo, err := s.store.GetWorkOrder(workOrderID)
-	if err != nil {
-		return err
-	}
-	if wo.Status != domain.StatusReviewed {
-		return domain.ErrWorkOrderNotReviewed
-	}
-	wo.Status = domain.StatusReleased
-	wo.UpdatedAt = time.Now()
-	if err := s.store.UpdateWorkOrder(wo); err != nil {
-		return err
-	}
-
-	// 消耗备件（如果存在）
-	if wo.SparePartSerial != "" {
-		if err := s.store.ConsumeSparePart(wo.ID); err != nil {
-			return err
-		}
-	}
-
 	rec := &domain.ReleaseRecord{
 		ID:          newID("rel-"),
 		WorkOrderID: workOrderID,
 		ReleasedAt:  time.Now(),
 	}
-	return s.store.CreateReleaseRecord(rec)
+	return s.store.ReleaseWorkOrder(workOrderID, rec)
 }
 
 // QueryPendingWorkOrders 查询待办工单：仍占用备件（状态非 Released 且 SparePartSerial 非空）或等待复验（FailureCount>0 且状态为 Tested）。

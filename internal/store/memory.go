@@ -189,6 +189,61 @@ func (s *MemoryStore) ConsumeSparePart(serial string) error {
 	return nil
 }
 
+// ReleaseWorkOrder 原子放行：在单次加锁内完成
+//  1. 校验工单存在且状态为 Reviewed（否则拒绝放行，覆盖「未复核」「已放行」等情形）；
+//  2. 若工单占用备件，按工单记录的备件序列号（非工单ID）校验备件为 Allocated 且归属本工单；
+//  3. 校验放行记录ID不冲突。
+//
+// 全部校验通过后才落库：工单置为 Released（UpdatedAt 对齐放行时间）、备件置为 Consumed、写入放行记录。
+// 任一校验失败立即返回错误且不修改任何状态，确保不会出现「工单已放行而备件未消耗」的半完成结果。
+func (s *MemoryStore) ReleaseWorkOrder(workOrderID string, rec *domain.ReleaseRecord) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	// ---- 校验阶段：先确认可放行，确认前不落库 ----
+	wo, ok := s.workOrders[workOrderID]
+	if !ok {
+		return domain.ErrNotFound
+	}
+	if wo.Status != domain.StatusReviewed {
+		return domain.ErrWorkOrderNotReviewed
+	}
+
+	// 备件以工单记录的序列号为准（历史上曾误用工单ID查备件，导致「记录不存在」与半完成结果）
+	var spare *domain.SparePart
+	if wo.SparePartSerial != "" {
+		sp, ok := s.spareParts[wo.SparePartSerial]
+		if !ok {
+			return domain.ErrNotFound
+		}
+		if sp.Status != domain.SpareAllocated || sp.AllocatedWorkOrder != workOrderID {
+			return fmt.Errorf("备件状态不一致")
+		}
+		spare = sp
+	}
+
+	if rec == nil {
+		return fmt.Errorf("放行记录不能为空")
+	}
+	if _, exists := s.releases[rec.ID]; exists {
+		return fmt.Errorf("放行记录ID已存在")
+	}
+
+	// ---- 写入阶段：校验全部通过，原子落库 ----
+	wo.Status = domain.StatusReleased
+	wo.UpdatedAt = rec.ReleasedAt
+	s.workOrders[workOrderID] = wo
+
+	if spare != nil {
+		spare.Status = domain.SpareConsumed
+		spare.AllocatedWorkOrder = ""
+		s.spareParts[spare.SerialNo] = spare
+	}
+
+	s.releases[rec.ID] = rec
+	return nil
+}
+
 func (s *MemoryStore) SaveTestReadings(readings []domain.TestReading) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -229,6 +284,17 @@ func (s *MemoryStore) CreateReleaseRecord(rec *domain.ReleaseRecord) error {
 	}
 	s.releases[rec.ID] = rec
 	return nil
+}
+
+// ListReleaseRecords 列举全部放行记录（审计用）。
+func (s *MemoryStore) ListReleaseRecords() ([]*domain.ReleaseRecord, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	result := make([]*domain.ReleaseRecord, 0, len(s.releases))
+	for _, rec := range s.releases {
+		result = append(result, rec)
+	}
+	return result, nil
 }
 
 func (s *MemoryStore) ListWorkOrders(filter func(*domain.WorkOrder) bool) ([]*domain.WorkOrder, error) {

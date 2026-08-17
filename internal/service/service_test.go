@@ -214,3 +214,127 @@ func TestPendingSorting(t *testing.T) {
 		t.Fatalf("排序错误：%s,%s,%s", pending[0].ID, pending[1].ID, pending[2].ID)
 	}
 }
+
+// setupReviewedWorkOrderWithSpare 准备一个已复核、占用备件的工单，供放行相关测试复用。
+func setupReviewedWorkOrderWithSpare(t *testing.T, svc *Service, st *store.MemoryStore, spareSerial string) *domain.WorkOrder {
+	t.Helper()
+	if err := st.CreateBatch(&domain.Batch{ID: "b1", Code: "B001", StandardVersion: "v1", CreatedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.AddSparePart(&domain.SparePart{SerialNo: spareSerial, Status: domain.SpareInStock}); err != nil {
+		t.Fatal(err)
+	}
+	wo, err := svc.ReceiveRelay("R001", "M1", domain.LineGradeA, "B001", time.Now().Add(24*time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, step := range []func() error{
+		func() error { return svc.Disassemble(wo.ID) },
+		func() error { return svc.ReplacePart(wo.ID, spareSerial) },
+		func() error {
+			return svc.RecordTests(wo.ID, []TestReadingInput{
+				{Parameter: "Voltage", Value: 12.5, StandardVersion: "v1"},
+				{Parameter: "Current", Value: 0.5, StandardVersion: "v1"},
+				{Parameter: "Resistance", Value: 10.0, StandardVersion: "v1"},
+			})
+		},
+		func() error { return svc.Review(wo.ID, true) },
+	} {
+		if err := step(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wo, _ = st.GetWorkOrder(wo.ID)
+	return wo
+}
+
+// TestReleaseConsumesCorrectSpareAndRecordsRelease 放行应按工单登记的备件序列号消耗备件，
+// 并写入放行记录（历史上曾误用工单ID查备件，导致「记录不存在」与半完成结果）。
+func TestReleaseConsumesCorrectSpareAndRecordsRelease(t *testing.T) {
+	svc, st := newTestService()
+	wo := setupReviewedWorkOrderWithSpare(t, svc, st, "S001")
+
+	if err := svc.Release(wo.ID); err != nil {
+		t.Fatalf("放行应成功，实际 %v", err)
+	}
+	stored, _ := st.GetWorkOrder(wo.ID)
+	if stored.Status != domain.StatusReleased {
+		t.Fatalf("工单应为 Released，实际 %s", stored.Status)
+	}
+	spares, _ := st.ListSpareParts()
+	if len(spares) != 1 || spares[0].Status != domain.SpareConsumed || spares[0].AllocatedWorkOrder != "" {
+		t.Fatalf("备件应被消耗且无归属，实际 %+v", spares)
+	}
+}
+
+// TestReleaseFailureLeavesNoHalfCompletedState 当备件状态与登记不一致导致放行失败时，
+// 工单必须停留在 Reviewed、备件维持原状、不得写入放行记录——即不留半完成结果，
+// 修复后可再次尝试放行而非陷入死锁状态。
+func TestReleaseFailureLeavesNoHalfCompletedState(t *testing.T) {
+	svc, st := newTestService()
+	wo := setupReviewedWorkOrderWithSpare(t, svc, st, "S001")
+
+	// 篡改备件状态，使其与工单登记不一致，模拟放行执行中遭遇不一致
+	sp, _ := st.ListSpareParts()
+	sp[0].Status = domain.SpareConsumed
+	sp[0].AllocatedWorkOrder = ""
+
+	if err := svc.Release(wo.ID); err == nil {
+		t.Fatal("备件状态不一致时放行应失败")
+	}
+
+	// 半完成检查：工单不应变为 Released
+	stored, _ := st.GetWorkOrder(wo.ID)
+	if stored.Status != domain.StatusReviewed {
+		t.Fatalf("放行失败后工单应保持 Reviewed，实际 %s（半完成！）", stored.Status)
+	}
+	// 放行记录不应存在
+	if rec, _ := findReleaseByWorkOrder(st, wo.ID); rec != nil {
+		t.Fatalf("放行失败不应写入放行记录，实际 %+v", rec)
+	}
+
+	// 恢复备件状态后再次放行应能成功，证明状态未被「卡死」
+	sp, _ = st.ListSpareParts()
+	sp[0].Status = domain.SpareAllocated
+	sp[0].AllocatedWorkOrder = wo.ID
+	if err := svc.Release(wo.ID); err != nil {
+		t.Fatalf("恢复备件状态后再次放行应成功，实际 %v", err)
+	}
+	stored, _ = st.GetWorkOrder(wo.ID)
+	if stored.Status != domain.StatusReleased {
+		t.Fatalf("再次放行后工单应为 Released，实际 %s", stored.Status)
+	}
+}
+
+// TestReleaseTwiceOnReleasedFailsCleanly 已放行工单再次放行应因状态不对而失败，
+// 返回 ErrWorkOrderNotReviewed，且不产生第二次消耗或第二条放行记录。
+func TestReleaseTwiceOnReleasedFailsCleanly(t *testing.T) {
+	svc, st := newTestService()
+	wo := setupReviewedWorkOrderWithSpare(t, svc, st, "S001")
+
+	if err := svc.Release(wo.ID); err != nil {
+		t.Fatalf("首次放行应成功，实际 %v", err)
+	}
+	if err := svc.Release(wo.ID); err != domain.ErrWorkOrderNotReviewed {
+		t.Fatalf("重复放行应返回 ErrWorkOrderNotReviewed，实际 %v", err)
+	}
+	// 备件仍为单条且保持消耗态，未被重复处理
+	spares, _ := st.ListSpareParts()
+	if len(spares) != 1 || spares[0].Status != domain.SpareConsumed {
+		t.Fatalf("重复放行不应影响已消耗备件，实际 %+v", spares)
+	}
+}
+
+// findReleaseByWorkOrder 辅助：在内存存储中按工单ID查找放行记录（用于断言）。
+func findReleaseByWorkOrder(st *store.MemoryStore, workOrderID string) (*domain.ReleaseRecord, error) {
+	records, err := st.ListReleaseRecords()
+	if err != nil {
+		return nil, err
+	}
+	for _, rec := range records {
+		if rec.WorkOrderID == workOrderID {
+			return rec, nil
+		}
+	}
+	return nil, nil
+}
