@@ -246,7 +246,7 @@ func (s *Service) Release(workOrderID string) error {
 
 	// 消耗备件（如果存在）
 	if wo.SparePartSerial != "" {
-		if err := s.store.ConsumeSparePart(wo.ID); err != nil {
+		if err := s.store.ConsumeSparePart(wo.SparePartSerial); err != nil {
 			return err
 		}
 	}
