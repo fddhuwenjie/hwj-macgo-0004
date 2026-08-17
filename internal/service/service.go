@@ -281,13 +281,13 @@ func (s *Service) QueryPendingWorkOrders() ([]*domain.WorkOrder, error) {
 		if pi != pj {
 			return pi > pj
 		}
-		// 承诺日期升序
-		if !ai.CommittedDate.Equal(aj.CommittedDate) {
-			return ai.CommittedDate.Before(aj.CommittedDate)
-		}
-		// 失败轮次降序
+		// 失败轮次降序：同线路等级下，复验失败次数多的优先
 		if ai.FailureCount != aj.FailureCount {
 			return ai.FailureCount > aj.FailureCount
+		}
+		// 承诺日期升序：失败轮次相同时，承诺日期早的优先
+		if !ai.CommittedDate.Equal(aj.CommittedDate) {
+			return ai.CommittedDate.Before(aj.CommittedDate)
 		}
 		// 稳定排序：按 ID 作为最后保证
 		return ai.ID < aj.ID

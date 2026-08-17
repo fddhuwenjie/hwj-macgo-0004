@@ -214,3 +214,45 @@ func TestPendingSorting(t *testing.T) {
 		t.Fatalf("排序错误：%s,%s,%s", pending[0].ID, pending[1].ID, pending[2].ID)
 	}
 }
+
+// TestPendingSortingFailureBeforeDate 验证：同线路等级下，复验失败次数多的工单必须排在
+// 承诺日期更早但无失败的工单之前。失败次数优先于承诺日期，否则会出现
+// "反复失败却排在仅承诺日期更近的工单之后"的错误排序。
+func TestPendingSortingFailureBeforeDate(t *testing.T) {
+	svc, st := newTestService()
+	b1 := &domain.Batch{ID: "b1", Code: "B001", StandardVersion: "v1", CreatedAt: time.Now()}
+	b2 := &domain.Batch{ID: "b2", Code: "B002", StandardVersion: "v1", CreatedAt: time.Now()}
+	st.CreateBatch(b1)
+	st.CreateBatch(b2)
+
+	// 重复失败的工单：线路A，连续两次复验失败，但承诺日期更晚
+	woFail, _ := svc.ReceiveRelay("R1", "M", domain.LineGradeA, "B001", time.Now().Add(48*time.Hour))
+	woFail, _ = st.GetWorkOrder(woFail.ID)
+	woFail.Status = domain.StatusTested
+	woFail.FailureCount = 2
+	st.UpdateWorkOrder(woFail)
+
+	// 未失败的工单：同为线路A，无失败，但承诺日期更早（更近）
+	woSoon, _ := svc.ReceiveRelay("R2", "M", domain.LineGradeA, "B002", time.Now().Add(1*time.Hour))
+	woSoon, _ = st.GetWorkOrder(woSoon.ID)
+	woSoon.Status = domain.StatusTested
+	woSoon.FailureCount = 0
+	// 占用状态以进入待办（需等待复验条件已满足 FailureCount>0 ，此处用占用备件兜底）
+	woSoon.SparePartSerial = "S1"
+	sp := &domain.SparePart{SerialNo: "S1", Status: domain.SpareInStock}
+	st.AddSparePart(sp)
+	st.UpdateWorkOrder(woSoon)
+
+	pending, err := svc.QueryPendingWorkOrders()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pending) != 2 {
+		t.Fatalf("期望2个待办，实际%d", len(pending))
+	}
+	// 失败2次的工单必须排在承诺日期更早但无失败的工单之前
+	if pending[0].ID != woFail.ID || pending[1].ID != woSoon.ID {
+		t.Fatalf("排序错误：期望 %s 在 %s 之前，实际 %s,%s",
+			woFail.ID, woSoon.ID, pending[0].ID, pending[1].ID)
+	}
+}
